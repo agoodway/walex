@@ -52,7 +52,12 @@ defmodule WalEx.Changes do
   end
 
   defmodule UpdatedRecord do
-    @moduledoc "A row updated within a transaction; includes the previous values when `REPLICA IDENTITY FULL` is set."
+    @moduledoc """
+    A row updated within a transaction. `old_record` holds the previous row
+    under `REPLICA IDENTITY FULL`, the previous identity columns under
+    `DEFAULT` or `USING INDEX` when one of them changed, and is empty
+    otherwise.
+    """
     defstruct [
       :type,
       :old_record,

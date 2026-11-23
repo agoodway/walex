@@ -15,7 +15,7 @@ where the `name` field changed:
     type: :update,
     source: %WalEx.Event.Source{
       name: "WalEx",
-      version: "4.9.0",
+      version: "4.9.1",
       db: "todos",
       schema: "public",
       table: "user",
@@ -53,7 +53,7 @@ where the `name` field changed:
 | `source` | Where the change came from: WalEx name and version, database, schema, table and column types. |
 | `new_record` | The row after an insert or update. `nil` for a delete. |
 | `old_record` | The row before a delete (key columns only without `REPLICA IDENTITY FULL`). `nil` for an insert, and for an update. |
-| `changes` | For an update, the changed fields with their `new_value` and `old_value`. Otherwise `nil`. |
+| `changes` | For an update, the changed fields with their `new_value` and `old_value`. Without `REPLICA IDENTITY FULL`, only the identity columns that changed (see [Replica identity](postgres-setup.md#replica-identity)). Otherwise `nil`. |
 | `timestamp` | The commit time of the transaction. |
 | `lsn` | The transaction's commit position, a `{xlog_file, xlog_offset}` tuple. |
 | `change_index` | The change's position within its transaction, counting from `0` in commit order. |
@@ -137,7 +137,10 @@ Filters drop events before your handler sees them:
   Use it to "unsubscribe" from specific records, for example during a
   migration or data fix, by adding a column like `event_subscribe: false`.
 - `unwatched_fields`: ignore an update whose only changes are in these fields,
-  for example `updated_at` set by a trigger, or a count.
+  for example `updated_at` set by a trigger, or a count. It reads `changes`,
+  so it needs `REPLICA IDENTITY FULL` to see every column. Without it, an
+  update counts as changed only through its identity columns, and an update
+  with empty `changes` is ignored.
 
 More filter helpers are in `WalEx.TransactionFilter`.
 

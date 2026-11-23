@@ -71,6 +71,31 @@ ALTER TABLE "user" REPLICA IDENTITY FULL;
 ALTER TABLE todo REPLICA IDENTITY FULL;
 ```
 
+The replica identity decides which old values an update or delete carries:
+
+| Replica identity | Update: old values in `changes` | Delete: `old_record` |
+| --- | --- | --- |
+| `FULL` | Every column, so `changes` lists every changed column. | The whole row. |
+| `DEFAULT` | The primary key columns, and only when one of them changed. | The primary key columns; the other columns are `nil`. |
+| `USING INDEX` | The index's columns, and only when one of them changed. | The index's columns; the other columns are `nil`. |
+| `NOTHING` | None. | None. |
+
+With `DEFAULT` or `USING INDEX`, `changes` is partial: it lists only the
+identity columns that changed. A changed column outside the identity is not
+in `changes` (its new value is still in `new_record`), and an update that
+changed no identity column has empty `changes`. `USING INDEX` lets you choose
+which columns those are, for example to see the old value of a status column
+without the cost of `FULL`:
+
+```sql
+CREATE UNIQUE INDEX todo_id_status_key ON todo (id, status);
+ALTER TABLE todo REPLICA IDENTITY USING INDEX todo_id_status_key;
+```
+
+The index must be unique, not partial, not deferrable, and on `NOT NULL`
+columns only. Partial `changes` also limits the `unwatched_fields` filter (see
+[Events](events.md#filters)).
+
 Be mindful of [replication
 gotchas](https://pgdash.io/blog/postgres-replication-gotchas.html).
 

@@ -201,6 +201,7 @@ defmodule WalEx.Replication.Publisher do
            message: %Messages.Update{
              relation_id: relation_id,
              old_tuple_data: old_tuple_data,
+             changed_key_tuple_data: changed_key_tuple_data,
              tuple_data: tuple_data
            }
          },
@@ -212,7 +213,7 @@ defmodule WalEx.Replication.Publisher do
        when is_map(relations) do
     case Map.fetch(relations, relation_id) do
       {:ok, %{columns: columns, namespace: namespace, name: name}} when is_list(columns) ->
-        old_data = data_tuple_to_map(columns, old_tuple_data)
+        old_data = old_update_data(columns, old_tuple_data, changed_key_tuple_data)
         data = data_tuple_to_map(columns, tuple_data)
 
         updated_record = %Changes.UpdatedRecord{
@@ -227,7 +228,11 @@ defmodule WalEx.Replication.Publisher do
         }
 
         {:ok, state} = add_change(state, lsn, txn, updated_record)
-        check_columns(state, relation_id, columns, [old_tuple_data, tuple_data])
+
+        check_columns(state, relation_id, columns, [
+          old_tuple_data || changed_key_tuple_data,
+          tuple_data
+        ])
 
       _ ->
         unknown_relation(state, relation_id)
@@ -382,6 +387,27 @@ defmodule WalEx.Replication.Publisher do
     do: length(columns) == tuple_size(tuple_data)
 
   defp columns_match?(_columns, _no_tuple), do: true
+
+  # An update's old row: the whole row from an 'O' tuple (REPLICA IDENTITY
+  # FULL), or the identity columns from a 'K' tuple (DEFAULT or USING INDEX,
+  # sent only when an identity column changed). A 'K' tuple has a value for
+  # every column, NULL outside the identity, so only the columns the relation
+  # flags as key are kept: a NULL there is not an old value.
+  defp old_update_data(columns, nil, key_tuple_data) when is_tuple(key_tuple_data) do
+    columns
+    |> data_tuple_to_map(key_tuple_data)
+    |> Map.take(key_column_names(columns))
+  end
+
+  defp old_update_data(columns, old_tuple_data, _key_tuple_data),
+    do: data_tuple_to_map(columns, old_tuple_data)
+
+  defp key_column_names(columns) do
+    # Bounded by the columns of the database schema, like data_tuple_to_map/2.
+    for %Messages.Relation.Column{name: name, flags: flags} <- columns,
+        is_binary(name) and is_list(flags) and :key in flags,
+        do: String.to_atom(name)
+  end
 
   defp data_tuple_to_map(columns, tuple_data) when is_list(columns) and is_tuple(tuple_data) do
     columns

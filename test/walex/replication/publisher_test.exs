@@ -3,9 +3,10 @@ defmodule WalEx.Replication.PublisherTest do
 
   import ExUnit.CaptureLog
 
-  alias WalEx.{Config, Config.Registry, Events, Events.EventModules}
+  alias WalEx.{Changes, Config, Config.Registry, Event, Events, Events.EventModules}
   alias WalEx.Decoder.Messages
   alias WalEx.Replication.Publisher
+  alias WalEx.TransactionFilter
 
   @app :publisher_test_app
   @ts ~U[2025-01-01 00:00:00Z]
@@ -233,6 +234,132 @@ defmodule WalEx.Replication.PublisherTest do
 
       assert log =~ "relation 7"
       assert [%{type: "INSERT", record: %{id: 1}}] = open_changes()
+    end
+  end
+
+  # pgoutput sends an update's old row as an 'O' tuple under REPLICA IDENTITY
+  # FULL, and as a 'K' tuple holding only the identity columns (the rest NULL)
+  # under DEFAULT or USING INDEX when one of those columns changed. Without
+  # either, there is no old row.
+  describe "the old row of an update, by replica identity" do
+    @key [:key]
+
+    defp identity_columns(identity_flags) do
+      [
+        %Messages.Relation.Column{name: "id", type: "int4", flags: @key},
+        %Messages.Relation.Column{name: "group_id", type: "int4", flags: @key},
+        %Messages.Relation.Column{name: "enabled", type: "bool", flags: @key},
+        %Messages.Relation.Column{name: "title", type: "text", flags: identity_flags}
+      ]
+    end
+
+    defp update_change(columns, update = %Messages.Update{}) do
+      :ok = Publisher.process_message_sync(relation_msg(7, columns), @app)
+      :ok = Publisher.process_message_sync(begin_msg({0, 0x10}), @app)
+      :ok = Publisher.process_message_sync(%{update | relation_id: 7}, @app)
+
+      [%Changes.UpdatedRecord{} = change] = open_changes()
+      {change, Event.cast(change, @app)}
+    end
+
+    test "FULL: the old row is the 'O' tuple and changes lists every changed column" do
+      {change, event} =
+        update_change(identity_columns(@key), %Messages.Update{
+          old_tuple_data: {"1", "10", "t", "Ann"},
+          tuple_data: {"1", "10", "f", "Bob"}
+        })
+
+      assert change.old_record == %{id: 1, group_id: 10, enabled: true, title: "Ann"}
+
+      assert event.changes == %{
+               enabled: %{old_value: true, new_value: false},
+               title: %{old_value: "Ann", new_value: "Bob"}
+             }
+    end
+
+    test "DEFAULT, or INDEX with no identity column changed: no old row, no changes" do
+      {change, event} =
+        update_change(identity_columns([]), %Messages.Update{
+          old_tuple_data: nil,
+          changed_key_tuple_data: nil,
+          tuple_data: {"1", "10", "t", "Bob"}
+        })
+
+      assert change.old_record == %{}
+      assert event.old_record == nil
+      assert event.changes == %{}
+    end
+
+    test "INDEX with an identity column changed: the old row is the identity columns" do
+      {change, event} =
+        update_change(identity_columns([]), %Messages.Update{
+          old_tuple_data: nil,
+          changed_key_tuple_data: {"1", "10", "t", nil},
+          tuple_data: {"1", "20", "f", "Bob"}
+        })
+
+      assert change.old_record == %{id: 1, group_id: 10, enabled: true}
+
+      # Only identity columns have old values, so a changed non-identity
+      # column (title) is not in changes: changes is partial.
+      assert event.changes == %{
+               group_id: %{old_value: 10, new_value: 20},
+               enabled: %{old_value: true, new_value: false}
+             }
+    end
+
+    test "DEFAULT with a primary key changed: the old row is the primary key" do
+      columns = [
+        %Messages.Relation.Column{name: "id", type: "int4", flags: @key},
+        %Messages.Relation.Column{name: "title", type: "text", flags: []}
+      ]
+
+      {change, event} =
+        update_change(columns, %Messages.Update{
+          changed_key_tuple_data: {"1", nil},
+          tuple_data: {"2", "Ann"}
+        })
+
+      assert change.old_record == %{id: 1}
+      assert event.changes == %{id: %{old_value: 1, new_value: 2}}
+    end
+
+    @tag ack: true
+    test "a key tuple that does not match the relation's columns is an error" do
+      :ok = Publisher.process_message_sync(relation_msg(7, identity_columns([])), @app)
+      :ok = Publisher.process_message_sync(begin_msg({0, 0x10}), @app)
+
+      update = %Messages.Update{
+        relation_id: 7,
+        changed_key_tuple_data: {"1"},
+        tuple_data: {"1", "20", "f", "Bob"}
+      }
+
+      capture_log(fn ->
+        assert {:error, {:column_mismatch, 7}} = Publisher.process_message_sync(update, @app)
+      end)
+    end
+
+    # unwatched_fields keeps an update with a change outside the list. With
+    # partial changes, only the identity columns count: an INDEX update that
+    # changed no identity column has no changes and is dropped, as every
+    # DEFAULT update is.
+    test "unwatched_fields sees only the identity columns of an INDEX update" do
+      {_change, key_changed} =
+        update_change(identity_columns([]), %Messages.Update{
+          changed_key_tuple_data: {"1", "10", "t", nil},
+          tuple_data: {"1", "10", "f", "Bob"}
+        })
+
+      {_change, key_unchanged} =
+        update_change(identity_columns([]), %Messages.Update{
+          tuple_data: {"1", "10", "t", "Bob"}
+        })
+
+      assert [^key_changed] =
+               TransactionFilter.filter_unwatched_fields([key_changed, key_unchanged], [:title])
+
+      assert [] = TransactionFilter.filter_unwatched_fields([key_changed], [:enabled])
     end
   end
 
