@@ -36,7 +36,7 @@ defmodule WalEx.Config do
           | {:publication, binary | atom | [binary | atom]}
           | {:username, binary}
           | {:webhook_signing_secret, binary}
-          | {:slot_name, binary}
+          | {:slot_name, binary | atom}
           | {:durable_slot, boolean}
           | {:slot_policy, :create_if_missing | :existing_only}
           | {:ack_after_processing, boolean}
@@ -303,11 +303,14 @@ defmodule WalEx.Config do
     end
   end
 
-  # parse_slot_name/2 reduces names to this form. The query builder checks it
-  # again because it interpolates the name into replication commands.
+  # parse_slot_name/3 reduces names to this form, except under :existing_only,
+  # where the name must already be in it. Postgres slot names are at most 63
+  # bytes. The query builder checks it again because it interpolates the name
+  # into replication commands.
   @doc false
   @spec valid_slot_name?(String.t()) :: boolean()
-  def valid_slot_name?(slot_name), do: Regex.match?(~r/\A[a-z0-9_]+\z/, slot_name)
+  def valid_slot_name?(slot_name),
+    do: byte_size(slot_name) <= 63 and Regex.match?(~r/\A[a-z0-9_]+\z/, slot_name)
 
   defp validate_slot_name(slot_name) when is_binary(slot_name) do
     if valid_slot_name?(slot_name),
@@ -319,8 +322,8 @@ defmodule WalEx.Config do
 
   defp invalid_slot_name_message(slot_name),
     do:
-      "slot_name must be non-empty and only contain [a-z0-9_] " <>
-        "(it has no letters or digits once sanitized), got: #{inspect(slot_name)}"
+      "slot_name must be 1 to 63 characters of [a-z0-9_] (sanitized first, except with " <>
+        "slot_policy: :existing_only, which uses it as given), got: #{inspect(slot_name)}"
 
   # The query builder quotes and escapes whatever passes here, so this only
   # rules out what it cannot represent: empty or oversized names (Postgres
@@ -398,6 +401,7 @@ defmodule WalEx.Config do
     subscriptions = Keyword.get(configs, :subscriptions, [])
     modules = Keyword.get(configs, :modules, [])
     ack_after_processing = parse_boolean!(configs, :ack_after_processing)
+    slot_policy = Keyword.get(configs, :slot_policy, :create_if_missing)
     check_listed_modules(modules, ack_after_processing)
     module_names = build_module_names(name, modules, subscriptions)
 
@@ -416,8 +420,8 @@ defmodule WalEx.Config do
       modules: module_names,
       webhook_signing_secret: Keyword.get(configs, :webhook_signing_secret),
       event_relay: Keyword.get(configs, :event_relay),
-      slot_name: Keyword.get(configs, :slot_name) |> parse_slot_name(name),
-      slot_policy: Keyword.get(configs, :slot_policy, :create_if_missing),
+      slot_name: Keyword.get(configs, :slot_name) |> parse_slot_name(name, slot_policy),
+      slot_policy: slot_policy,
       durable_slot: parse_boolean!(configs, :durable_slot),
       ack_after_processing: ack_after_processing,
       standby_status_interval:
@@ -548,8 +552,12 @@ defmodule WalEx.Config do
         do: {k, if(is_binary(v), do: URI.decode(v), else: v)}
   end
 
-  defp parse_slot_name(nil, app_name), do: clean_slot_name(app_name) <> "_walex"
-  defp parse_slot_name(slot_name, _app_name), do: clean_slot_name(slot_name)
+  defp parse_slot_name(nil, app_name, _slot_policy), do: clean_slot_name(app_name) <> "_walex"
+
+  # A preprovisioned slot is named by someone else: rewriting the name could
+  # select a different slot, so it is kept as given and validated instead.
+  defp parse_slot_name(slot_name, _app_name, :existing_only), do: to_string(slot_name)
+  defp parse_slot_name(slot_name, _app_name, _slot_policy), do: clean_slot_name(slot_name)
 
   defp clean_slot_name(name) do
     name
@@ -588,7 +596,11 @@ defmodule WalEx.Config do
   # Runtime values follow the same rules as startup ones, or a stored "false"
   # would read as true on the next start.
   defp normalize_value(key, value) when key in @boolean_keys, do: to_boolean!(value, key)
-  defp normalize_value(:slot_name, value) when not is_nil(value), do: parse_slot_name(value, nil)
+  # slot_name cannot be replaced under :existing_only (it implies
+  # ack_after_processing), so a replacement is always sanitized.
+  defp normalize_value(:slot_name, value) when not is_nil(value),
+    do: parse_slot_name(value, nil, :create_if_missing)
+
   defp normalize_value(:publication, value), do: parse_publication(value)
   defp normalize_value(_key, value), do: value
 

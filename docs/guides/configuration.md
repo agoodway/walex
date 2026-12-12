@@ -144,7 +144,9 @@ Use `:existing_only` for externally managed slots. It requires
 `durable_slot: true`, `ack_after_processing: true` and PostgreSQL 13+.
 On startup and every reconnect WalEx waits for a permanent
 `pgoutput` slot in this database with the configured name. Invalid policies
-raise at startup. WalEx never creates a slot in this mode.
+raise at startup. WalEx never creates a slot in this mode, and uses `slot_name`
+as given rather than sanitizing it, so it must already be 1 to 63 characters
+of `[a-z0-9_]`.
 
 For example, provision `my_app_slot` before starting WalEx with this configuration.
 

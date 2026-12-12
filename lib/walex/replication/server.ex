@@ -283,19 +283,21 @@ defmodule WalEx.Replication.Server do
   end
 
   # Raising out of handle_data lets OTP include the socket buffer in a crash
-  # report. Postgrex logs disconnect reasons, so neither may contain the frame.
+  # report, and Postgrex logs disconnect reasons, so neither may contain the
+  # frame. This covers decoding and the middleware call; a raise in the
+  # Server's own tracking afterwards is a bug and still crashes.
   defp decode(frame) do
     {:ok, Decoder.decode_message(frame)}
   catch
     kind, reason ->
-      {:error, {:decode_failed, Helpers.replication_failure(kind, reason, __STACKTRACE__)}}
+      {:error, {:decode_failed, Helpers.caught_failure(kind, reason, __STACKTRACE__)}}
   end
 
   defp dispatch(state, message) do
     state.message_middleware.(message, state.app_name)
   catch
     kind, reason ->
-      failure = Helpers.replication_failure(kind, reason, __STACKTRACE__)
+      failure = Helpers.caught_failure(kind, reason, __STACKTRACE__)
       disconnect_failed(state, message, {:dispatch_failed, failure})
   else
     result -> handle_processed(state, message, result)
@@ -405,10 +407,18 @@ defmodule WalEx.Replication.Server do
   # sees the state from before it. That is why the failure streak lives in the
   # config agent.
   defp disconnect_failed(state, message, reason) do
-    failures = Config.record_failure(state.app_name, failing_lsn(state, message))
-    emit_handler_failed(state, reason, failures)
+    failures = record_failure(state, failing_lsn(state, message))
+    emit_failure(state, reason, failures)
     {:disconnect, reason}
   end
+
+  # The streak drives the reconnect backoff, which only helps when the slot
+  # redelivers. A temporary slot is dropped on disconnect, so waiting would
+  # only widen the gap of skipped changes: it reconnects at once instead.
+  defp record_failure(state = %{durable_slot: true}, lsn),
+    do: Config.record_failure(state.app_name, lsn)
+
+  defp record_failure(state, _lsn), do: state.consecutive_failures + 1
 
   # The commit LSN of the transaction that failed: the failing message's own
   # when it carries one (BEGIN announces it as final_lsn), otherwise that of
@@ -417,11 +427,13 @@ defmodule WalEx.Replication.Server do
   defp failing_lsn(_state, %Messages.Commit{lsn: lsn}), do: Decoder.lsn_to_integer(lsn)
   defp failing_lsn(state, _message), do: state.txn_lsn
 
-  defp emit_handler_failed(state, reason = {:handler_failed, _details}, failures) do
-    emit(state, :handler_failed, %{consecutive_failures: failures}, %{reason: reason})
-  end
+  # Every reason passed to disconnect_failed/3 is already redacted, so it is
+  # safe in telemetry metadata.
+  defp emit_failure(state, reason = {:handler_failed, _details}, failures),
+    do: emit(state, :handler_failed, %{consecutive_failures: failures}, %{reason: reason})
 
-  defp emit_handler_failed(_state, _reason, _failures), do: :ok
+  defp emit_failure(state, reason, failures),
+    do: emit(state, :processing_failed, %{consecutive_failures: failures}, %{reason: reason})
 
   defp track_and_ack(state, message) do
     state
@@ -655,19 +667,27 @@ defmodule WalEx.Replication.Server do
     checks = state.slot_checks + 1
     delay = failure_backoff(checks, state.failure_backoff_base_ms)
 
-    Logger.error(
-      "#{slot_unavailable_message(reason, state.slot_name)} Checking again in #{delay}ms."
-    )
+    Logger.error("#{slot_unavailable_message(reason, state)} Checking again in #{delay}ms.")
 
     emit(state, :slot_missing, %{}, %{reason: reason})
     {:noreply, schedule_slot_check(%{state | slot_checks: checks}, delay)}
   end
 
-  defp slot_unavailable_message(:missing, slot_name) do
-    "Replication slot #{slot_name} is missing or incompatible. Replication paused to avoid skipping changes."
+  # Telemetry reports both policies as :missing; only the remedy differs.
+  defp slot_unavailable_message(:missing, %{slot_policy: :existing_only, slot_name: slot_name}) do
+    "Replication slot #{slot_name} is missing, or is temporary, for another database or not " <>
+      "pgoutput. With slot_policy: :existing_only WalEx never creates it: provision it, and " <>
+      "replication resumes once it is available."
   end
 
-  defp slot_unavailable_message(:lost, slot_name) do
+  defp slot_unavailable_message(:missing, %{slot_name: slot_name}) do
+    "Replication slot #{slot_name} is missing, though this instance has streamed from it " <>
+      "(dropped, or lost in a failover, upgrade or provider cleanup). It is not recreated: " <>
+      "a new slot would skip every change since the last acknowledgement. Restore or " <>
+      "recreate it, or restart WalEx to accept the gap."
+  end
+
+  defp slot_unavailable_message(:lost, %{slot_name: slot_name}) do
     "Replication slot #{slot_name} has been invalidated (wal_status 'lost'): the changes " <>
       "it retained are gone. Drop and recreate it, accepting the gap."
   end

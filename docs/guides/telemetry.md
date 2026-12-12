@@ -27,6 +27,7 @@ measurement.
 | `[:walex, :replication, :streaming]` | On the first replication message of a connection, that is, once the slot is acquired and Postgres is streaming. |
 | `[:walex, :replication, :disconnected]` | When the connection drops. |
 | `[:walex, :replication, :handler_failed]` | With `ack_after_processing: true`, when WalEx disconnects because a handler failed. See below. |
+| `[:walex, :replication, :processing_failed]` | When WalEx disconnects because of any other processing failure, such as a message it could not decode. See below. |
 | `[:walex, :replication, :slot_missing]` | With `ack_after_processing: true`, when WalEx will not stream because the durable slot is missing or invalidated. See below. |
 
 ### handler_failed
@@ -44,13 +45,24 @@ Additional metadata: `reason`, which is
   and `exception` is `nil`.
 
 The reason never carries the exception message, because it can contain row
-data. The full error, with its stacktrace, is logged once when the handler
-fails.
+data. The failure is logged once when the handler fails, with the exception
+module and the stacktrace, but neither the message nor the arguments of the
+stack frames (only their arity).
 
-The event does not fire for the other failures that make WalEx disconnect, or
-for a disconnect by Postgres because handlers took longer than
+The event does not fire for the other failures that make WalEx disconnect
+(see `processing_failed`), or for a disconnect by Postgres because handlers took longer than
 `wal_sender_timeout`. See [Delivery
 Guarantees](delivery-guarantees.md#handler-failures-and-backoff).
+
+### processing_failed
+
+Fires on the disconnects listed under [other processing
+failures](delivery-guarantees.md#handler-failures-and-backoff), in either
+acknowledgement mode. It has the same `consecutive_failures` measurement as
+`handler_failed`, and the disconnect reason as `reason` metadata, for example
+`{:decode_failed, %{kind: :error, exception: MatchError}}`. The reason never
+carries row data. With a temporary slot the count is always 1, because there is
+no backoff to drive.
 
 ### slot_missing
 

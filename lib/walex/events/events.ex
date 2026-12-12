@@ -5,7 +5,7 @@ defmodule WalEx.Events do
 
   use GenServer
 
-  alias WalEx.{Changes.Transaction, Config, Config.Registry, Events.EventModules}
+  alias WalEx.{Changes.Transaction, Config, Config.Registry, Events.EventModules, Helpers}
 
   require Logger
 
@@ -38,6 +38,10 @@ defmodule WalEx.Events do
     {:ok,
      %{ack_after_processing: opts |> Keyword.get(:app_name) |> Config.ack_after_processing?()}}
   end
+
+  # The state holds no row data; the messages and exit reasons do.
+  @impl true
+  def format_status(status), do: Helpers.redact_status(status)
 
   @impl true
   def handle_call({:process, txn, app_name}, _from, state) do

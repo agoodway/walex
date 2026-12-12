@@ -41,6 +41,35 @@ defmodule WalEx.ConfigTest do
     end
   end
 
+  @existing_only [slot_policy: :existing_only, durable_slot: true, ack_after_processing: true]
+
+  describe "slot_name with slot_policy: :existing_only" do
+    test "keeps a preprovisioned name verbatim instead of sanitizing it" do
+      for {given, expected} <- [
+            {"orders__prod", "orders__prod"},
+            {"_orders_prod_", "_orders_prod_"},
+            {:my_app_slot, "my_app_slot"}
+          ] do
+        configs = Keyword.merge(@base_configs, @existing_only ++ [slot_name: given])
+        {:ok, pid} = Config.start_link(configs: configs)
+
+        assert expected == Config.get_configs(@app_name, :slot_name)
+
+        GenServer.stop(pid)
+      end
+    end
+
+    test "rejects a name it would otherwise have to rewrite" do
+      for bad <- ["Orders", "orders-prod", "app.orders", "orders\n", String.duplicate("a", 64)] do
+        assert_raise ArgumentError, ~r/slot_name/, fn ->
+          Config.start_link(
+            configs: Keyword.merge(@base_configs, @existing_only ++ [slot_name: bad])
+          )
+        end
+      end
+    end
+  end
+
   setup_all do
     {:ok, _pid} = WalExRegistry.start_registry()
     :timer.sleep(1000)

@@ -81,6 +81,15 @@ defmodule WalEx.Replication.Publisher do
      }}
   end
 
+  # The open transaction holds row data: only its LSN and size are shown.
+  @impl true
+  def format_status(status), do: Helpers.redact_status(status, &summarize_state/1)
+
+  defp summarize_state(state = %State{transaction: {lsn, txn}}),
+    do: %{state | transaction: {lsn, %{changes: length(txn.changes)}}}
+
+  defp summarize_state(state), do: state
+
   @impl true
   def handle_cast(message, state) do
     case process_message(message, state) do
@@ -118,8 +127,13 @@ defmodule WalEx.Replication.Publisher do
     process_message(message, state)
   catch
     kind, reason ->
-      failure = Helpers.replication_failure(kind, reason, __STACKTRACE__)
-      Logger.error("Publisher failed, its transaction will be redelivered: #{inspect(failure)}")
+      failure =
+        Helpers.log_caught_failure(
+          "Publisher failed, its transaction will be redelivered:",
+          kind,
+          reason,
+          __STACKTRACE__
+        )
 
       {:error, {:publisher_failed, failure}, state}
   end

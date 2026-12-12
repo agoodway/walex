@@ -113,20 +113,24 @@ the transaction.
   the failing transaction.
 
 **Other processing failures.** The same backoff applies to the other failures
-that make WalEx disconnect. They do not emit `handler_failed`:
+that make WalEx disconnect. They emit `processing_failed` instead of
+`handler_failed`:
 
 | Disconnect reason | Cause |
 | --- | --- |
 | `{:decode_failed, %{kind: _, exception: _}}` | A replication message could not be decoded. |
-| `{:publisher_failed, %{kind: _, exception: _}}` | An error inside WalEx while it built the transaction, for example a value it failed to cast. Only the failure kind and exception module are logged. |
+| `{:publisher_failed, %{kind: _, exception: _}}` | An error inside WalEx while it built the transaction, for example a value it failed to cast. The failure kind, exception module and stack location are logged, never the message. |
 | `{:column_mismatch, relation_id}` | A change whose values do not match its relation's columns. |
 | `{:unknown_relation, relation_id}` | A change for a relation WalEx has no definition for. |
 | `{:commit_mismatch, %{commit_lsn: _, open_lsn: _}}` | A COMMIT that does not match the open transaction. |
 | `{:dispatch_failed, %{kind: _, exception: _}}` | Dispatch raised, threw or exited, for example when the publisher was unavailable. |
 | `:unexpected_middleware_result` | The middleware returned an unexpected value. |
 
-Decode and dispatch exceptions trigger disconnect and backoff in both modes.
-Only durable slots with processing acknowledgements provide replay of failed work.
+Decode and dispatch exceptions disconnect in both modes. On a durable slot
+WalEx then backs off before reconnecting. A temporary slot is dropped on
+disconnect, so nothing is redelivered and WalEx reconnects at once, skipping
+the failed work and anything committed meanwhile. Only durable slots with
+processing acknowledgements guarantee replay of failed work.
 Application handler exceptions still follow the [existing telemetry contract](telemetry.md#event-handler).
 
 The failure reports never carry the exception message, because it can contain
