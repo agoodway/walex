@@ -118,11 +118,16 @@ that make WalEx disconnect. They do not emit `handler_failed`:
 | Disconnect reason | Cause |
 | --- | --- |
 | `{:decode_failed, %{kind: _, exception: _}}` | A replication message could not be decoded. |
-| `{:publisher_failed, %{kind: _, exception: _}}` | An error inside WalEx while it built the transaction, for example a value it failed to cast. The full error is logged. |
+| `{:publisher_failed, %{kind: _, exception: _}}` | An error inside WalEx while it built the transaction, for example a value it failed to cast. Only the failure kind and exception module are logged. |
 | `{:column_mismatch, relation_id}` | A change whose values do not match its relation's columns. |
 | `{:unknown_relation, relation_id}` | A change for a relation WalEx has no definition for. |
 | `{:commit_mismatch, %{commit_lsn: _, open_lsn: _}}` | A COMMIT that does not match the open transaction. |
-| `{:unexpected_middleware_result, result}` | A custom `message_middleware` returned something other than `:ok` or `{:error, _}`. |
+| `{:dispatch_failed, %{kind: _, exception: _}}` | Dispatch raised, threw or exited, for example when the publisher was unavailable. |
+| `:unexpected_middleware_result` | The middleware returned an unexpected value. |
+
+Decode and dispatch exceptions trigger disconnect and backoff in both modes.
+Only durable slots with processing acknowledgements provide replay of failed work.
+Application handler exceptions still follow the [existing telemetry contract](telemetry.md#event-handler).
 
 The failure reports never carry the exception message, because it can contain
 row data. See [Telemetry](telemetry.md#handler_failed).
@@ -217,7 +222,8 @@ Postgres invalidates the slot (next section).
 
 ## A missing or lost slot
 
-With `ack_after_processing`, if a durable slot that this WalEx instance has
+With the default `slot_policy: :create_if_missing` and `ack_after_processing`,
+if a durable slot that this WalEx instance has
 already streamed from disappears, WalEx does not create a new one. A new slot
 starts at the current position, so every change since the last acknowledgement
 would be skipped. A slot can disappear when:
@@ -235,9 +241,11 @@ An invalidated slot (`wal_status = 'lost'`, for example after exceeding
 `max_slot_wal_keep_size`, or PostgreSQL 18's `idle_replication_slot_timeout`)
 is treated the same way, with `reason: :lost`.
 
-To recover, restore the slot, or accept the gap by dropping and recreating it.
-For a missing slot, you can also restart WalEx, which then creates it.
+The default policy can create a missing slot after a full restart. With
+[`slot_policy: :existing_only`](configuration.md#replication-slot), WalEx
+also waits on first startup and after restarts. Temporary slots, slots for
+other databases and slots using other plugins count as missing.
 
-This only protects reconnects within a running WalEx. A fresh start cannot
-tell a *missing* slot from a first deploy, so it creates the slot. An
-invalidated slot is detected on a cold start too.
+The caller provisions the slot and owns recovery. WalEx resumes when a
+compatible slot appears. It cannot detect an external replacement under
+the same name. A new slot cannot replay the missing interval.

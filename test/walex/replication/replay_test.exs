@@ -13,6 +13,7 @@ defmodule WalEx.Replication.ReplayTest do
   """
   use ExUnit.Case, async: false
 
+  import ExUnit.CaptureLog
   import WalEx.Support.TestHelpers
 
   alias WalEx.{Config.Registry, Decoder}
@@ -104,6 +105,96 @@ defmodule WalEx.Replication.ReplayTest do
     end)
 
     %{conn: conn}
+  end
+
+  test "existing_only rejects a temporary pgoutput slot with the requested name", %{conn: conn} do
+    Postgrex.query!(
+      conn,
+      "SELECT slot_name FROM pg_create_logical_replication_slot($1, 'pgoutput', true)",
+      [@slot_name]
+    )
+
+    attach_telemetry([[:walex, :replication, :slot_missing]])
+    {:ok, _} = start_walex_supervised([slot_policy: :existing_only] ++ @walex_configs)
+
+    assert_receive {:telemetry, [:walex, :replication, :slot_missing], _,
+                    %{slot_name: @slot_name, reason: :missing}},
+                   5000
+
+    assert %{rows: [[true]]} =
+             Postgrex.query!(
+               conn,
+               "SELECT temporary FROM pg_replication_slots WHERE slot_name = $1",
+               [@slot_name]
+             )
+  end
+
+  test "existing_only waits for provisioning and resumes from the provisioned slot", %{conn: conn} do
+    attach_telemetry(for event <- [:slot_missing, :streaming], do: [:walex, :replication, event])
+
+    {:ok, _} = start_walex_supervised([slot_policy: :existing_only] ++ @walex_configs)
+
+    assert_receive {:telemetry, [:walex, :replication, :slot_missing], %{system_time: _},
+                    %{reason: :missing}},
+                   5000
+
+    assert %{rows: []} =
+             Postgrex.query!(conn, "SELECT 1 FROM pg_replication_slots WHERE slot_name = $1", [
+               @slot_name
+             ])
+
+    refute_received {:telemetry, [:walex, :replication, :streaming], _, _}
+
+    Postgrex.query!(
+      conn,
+      "SELECT slot_name FROM pg_create_logical_replication_slot($1, 'pgoutput')",
+      [@slot_name]
+    )
+
+    assert_receive {:telemetry, [:walex, :replication, :streaming], _, %{slot_name: @slot_name}},
+                   10_000
+
+    assert slot_active?(conn)
+    email = "existing-fail-#{System.unique_integer([:positive])}@example.com"
+    insert_user(conn, email)
+    assert_receive {:delivered, ^email, 1, lsn, index}, 10_000
+    assert_receive {:delivered, ^email, 2, ^lsn, ^index}, 30_000
+    wait_until(fn -> confirmed_past?(conn, lsn) end, "the replayed commit to be acknowledged")
+  end
+
+  test "a dispatch exception on real WAL reconnects in the same process without logging the row",
+       %{conn: conn} do
+    email = "wal-sentinel-#{System.unique_integer([:positive])}@example.com"
+    parent = self()
+
+    middleware = fn
+      %Decoder.Messages.Insert{tuple_data: tuple}, _ ->
+        if email in Tuple.to_list(tuple) do
+          send(parent, {:dispatch, self()})
+          if :ets.insert_new(@table, {:failed_dispatch, true}), do: raise(email)
+        end
+
+        :ok
+
+      _, _ ->
+        :ok
+    end
+
+    opts =
+      Keyword.merge(@walex_configs, ack_after_processing: false, message_middleware: middleware)
+
+    log =
+      capture_log(fn ->
+        {:ok, _} = start_walex_supervised(opts)
+        wait_until(fn -> slot_active?(conn) end, "the slot to become active")
+        insert_user(conn, email)
+        assert_receive {:dispatch, pid}, 10_000
+        assert_receive {:dispatch, ^pid}, 15_000
+        assert Process.alive?(pid)
+      end)
+
+    assert log =~ "dispatch_failed"
+    refute log =~ email
   end
 
   test "a failed transaction is redelivered and handled ones are not", %{conn: conn} do

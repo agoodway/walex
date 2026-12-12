@@ -83,6 +83,7 @@ defmodule WalEx.Replication.Server do
     [
       slot_name: slot_name,
       publication: publication,
+      slot_policy: slot_policy,
       durable_slot: durable_slot,
       message_middleware: message_middleware,
       ack_after_processing: ack_after_processing,
@@ -91,6 +92,7 @@ defmodule WalEx.Replication.Server do
       Config.get_configs(app_name, [
         :slot_name,
         :publication,
+        :slot_policy,
         :durable_slot,
         :message_middleware,
         :ack_after_processing,
@@ -103,6 +105,7 @@ defmodule WalEx.Replication.Server do
         app_name: app_name,
         slot_name: slot_name,
         publication: publication,
+        slot_policy: slot_policy,
         durable_slot: durable_slot,
         message_middleware: message_middleware,
         ack_after_processing: ack_after_processing,
@@ -262,10 +265,9 @@ defmodule WalEx.Replication.Server do
   def handle_data(<<?w, _wal_start::64, _wal_end::64, _clock::64, rest::binary>>, state) do
     state = mark_streaming(state)
 
-    case decode(state, rest) do
+    case decode(rest) do
       {:ok, message} ->
-        result = state.message_middleware.(message, state.app_name)
-        handle_processed(state, message, result)
+        dispatch(state, message)
 
       {:error, reason} ->
         disconnect_failed(state, nil, reason)
@@ -280,25 +282,24 @@ defmodule WalEx.Replication.Server do
     |> keepalive_reply(reply_requested)
   end
 
-  # A frame that cannot be decoded is a failed message like any other when its
-  # position is acknowledged: back off and have Postgres redeliver it. Without
-  # ack_after_processing it crashes the server, as it always did.
-  defp decode(%{ack_after_processing: true}, frame) do
+  # Raising out of handle_data lets OTP include the socket buffer in a crash
+  # report. Postgrex logs disconnect reasons, so neither may contain the frame.
+  defp decode(frame) do
     {:ok, Decoder.decode_message(frame)}
   catch
     kind, reason ->
-      failure =
-        Helpers.log_caught_failure(
-          "Failed to decode a replication message, it will be redelivered:",
-          kind,
-          reason,
-          __STACKTRACE__
-        )
-
-      {:error, {:decode_failed, failure}}
+      {:error, {:decode_failed, Helpers.replication_failure(kind, reason, __STACKTRACE__)}}
   end
 
-  defp decode(_state, frame), do: {:ok, Decoder.decode_message(frame)}
+  defp dispatch(state, message) do
+    state.message_middleware.(message, state.app_name)
+  catch
+    kind, reason ->
+      failure = Helpers.replication_failure(kind, reason, __STACKTRACE__)
+      disconnect_failed(state, message, {:dispatch_failed, failure})
+  else
+    result -> handle_processed(state, message, result)
+  end
 
   defp keepalive_reply(state, 1), do: state |> status_update(:requested) |> noreply()
   defp keepalive_reply(state, 0), do: {:noreply, [], state}
@@ -347,8 +348,8 @@ defmodule WalEx.Replication.Server do
 
   def handle_info({:check_slot_status, _stale_token}, state), do: {:noreply, state}
 
-  def handle_info(message, state) do
-    Logger.debug("Ignoring unexpected message: #{inspect(message)}")
+  def handle_info(_message, state) do
+    Logger.debug("Ignoring unexpected replication message")
     {:noreply, state}
   end
 
@@ -394,8 +395,8 @@ defmodule WalEx.Replication.Server do
     do: track_and_ack(state, message)
 
   # Anything but :ok cannot be taken as success when the position is acknowledged.
-  defp handle_processed(state = %{ack_after_processing: true}, message, other),
-    do: disconnect_failed(state, message, {:unexpected_middleware_result, other})
+  defp handle_processed(state = %{ack_after_processing: true}, message, _other),
+    do: disconnect_failed(state, message, :unexpected_middleware_result)
 
   defp handle_processed(state, message, _result), do: track_and_ack(state, message)
 
@@ -602,6 +603,9 @@ defmodule WalEx.Replication.Server do
   defp slot_row([row], columns), do: columns |> Enum.zip(row) |> Map.new()
   defp slot_row(rows, _columns), do: {:unexpected_rows, rows}
 
+  defp handle_slot(nil, state = %{slot_policy: :existing_only}),
+    do: slot_unavailable(state, :missing)
+
   # With ack_after_processing a slot this instance has streamed from cannot
   # simply be created again: the new slot starts at the current position, so
   # every change committed since the last acknowledgement would be skipped.
@@ -660,10 +664,7 @@ defmodule WalEx.Replication.Server do
   end
 
   defp slot_unavailable_message(:missing, slot_name) do
-    "Replication slot #{slot_name} is missing, though this instance has streamed from it " <>
-      "(dropped, or lost in a failover, upgrade or provider cleanup). It is not recreated: " <>
-      "a new slot would skip every change since the last acknowledgement. Restore or " <>
-      "recreate it, or restart WalEx to accept the gap."
+    "Replication slot #{slot_name} is missing or incompatible. Replication paused to avoid skipping changes."
   end
 
   defp slot_unavailable_message(:lost, slot_name) do

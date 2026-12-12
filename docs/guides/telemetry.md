@@ -54,9 +54,15 @@ Guarantees](delivery-guarantees.md#handler-failures-and-backoff).
 
 ### slot_missing
 
-Additional metadata: `reason`, either `:missing` (the slot this instance had
-streamed from no longer exists) or `:lost` (the slot was invalidated,
-`wal_status = 'lost'`). See [Delivery
+The `reason` metadata distinguishes two cases.
+
+- `:missing` means a slot this instance streamed from no longer exists.
+  With `slot_policy: :existing_only`, it also covers startup and reconnect
+  when no permanent `pgoutput` slot with the configured name exists in the
+  current database.
+- `:lost` means PostgreSQL invalidated the slot (`wal_status = 'lost'`).
+
+See [Delivery
 Guarantees](delivery-guarantees.md#a-missing-or-lost-slot).
 
 ## Event handler

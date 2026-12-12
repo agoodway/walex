@@ -118,13 +118,8 @@ defmodule WalEx.Replication.Publisher do
     process_message(message, state)
   catch
     kind, reason ->
-      failure =
-        Helpers.log_caught_failure(
-          "Publisher failed, its transaction will be redelivered:",
-          kind,
-          reason,
-          __STACKTRACE__
-        )
+      failure = Helpers.replication_failure(kind, reason, __STACKTRACE__)
+      Logger.error("Publisher failed, its transaction will be redelivered: #{inspect(failure)}")
 
       {:error, {:publisher_failed, failure}, state}
   end

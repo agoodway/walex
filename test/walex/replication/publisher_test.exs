@@ -382,10 +382,12 @@ defmodule WalEx.Replication.PublisherTest do
       log =
         capture_log(fn ->
           assert {:error, {:publisher_failed, %{kind: :error, exception: Decimal.Error}}} =
-                   Publisher.process_message_sync(insert, @app)
+                   result = Publisher.process_message_sync(insert, @app)
+
+          refute inspect(result) =~ "not a number"
         end)
 
-      assert log =~ "Decimal.Error"
+      refute log =~ "not a number"
       assert %{transaction: nil} = publisher_state()
       assert pid == publisher_pid()
     end

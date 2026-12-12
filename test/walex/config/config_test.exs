@@ -28,6 +28,19 @@ defmodule WalEx.ConfigTest do
     modules: [MyApp.CustomModule]
   ]
 
+  test "existing_only requires a durable slot and invalid policies never fall back to creation" do
+    for opts <- [
+          [slot_policy: :existing_only],
+          [slot_policy: :existing_only, durable_slot: true],
+          [slot_policy: :typo, durable_slot: true],
+          [slot_policy: nil]
+        ] do
+      assert_raise ArgumentError, ~r/slot_policy/, fn ->
+        Config.start_link(configs: @base_configs ++ opts)
+      end
+    end
+  end
+
   setup_all do
     {:ok, _pid} = WalExRegistry.start_registry()
     :timer.sleep(1000)
@@ -97,6 +110,7 @@ defmodule WalEx.ConfigTest do
                webhook_signing_secret: nil,
                event_relay: nil,
                slot_name: "my_app_walex",
+               slot_policy: :create_if_missing,
                durable_slot: false,
                ack_after_processing: false,
                standby_status_interval: nil,
@@ -246,7 +260,7 @@ defmodule WalEx.ConfigTest do
     end
 
     test "should not allow options that are read once at startup" do
-      for key <- [:ack_after_processing, :standby_status_interval] do
+      for key <- [:slot_policy, :ack_after_processing, :standby_status_interval] do
         assert_raise FunctionClauseError, fn ->
           Config.replace_config(@app_name, key, true)
         end

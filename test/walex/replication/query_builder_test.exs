@@ -15,6 +15,20 @@ defmodule WalEx.Replication.QueryBuilderTest do
                "pubname IN ('a', 'b')"
     end
 
+    test "existing_only checks permanent pgoutput slots in this database with processing acknowledgements" do
+      sql =
+        QueryBuilder.slot_exists(%{
+          slot_name: "s",
+          slot_policy: :existing_only,
+          ack_after_processing: true
+        })
+
+      assert sql =~ "wal_status"
+      assert sql =~ "database = current_database()"
+      assert sql =~ "plugin = 'pgoutput'"
+      assert sql =~ "NOT temporary"
+    end
+
     test "slot_exists is scoped to this database and pgoutput" do
       for config <- [%{slot_name: "s"}, %{slot_name: "s", ack_after_processing: true}] do
         sql = QueryBuilder.slot_exists(config)

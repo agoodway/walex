@@ -46,6 +46,13 @@ defmodule WalEx.Helpers do
   end
 
   @doc false
+  @spec replication_failure(:error | :exit | :throw, term(), Exception.stacktrace()) ::
+          %{kind: :error | :exit | :throw, exception: module() | nil}
+  def replication_failure(kind, reason, stacktrace) do
+    %{kind: kind, exception: exception_module(kind, reason, stacktrace)}
+  end
+
+  @doc false
   # The exception module of a caught `kind`/`reason` (e.g. `RuntimeError`), or
   # `nil` for a throw or an exit.
   @spec exception_module(:error | :exit | :throw, term(), Exception.stacktrace()) ::

@@ -27,10 +27,14 @@ defmodule WalEx.Replication.QueryBuilder do
 
   @doc """
   Query that returns the `active` flag and `confirmed_flush_lsn` for the
-  configured replication slot, and with `ack_after_processing` also its
+  configured replication slot, and with `ack_after_processing` or `:existing_only` also its
   `wal_status` (Postgres 13+), to detect an invalidated slot. Only this
   database's `pgoutput` slots are considered.
   """
+  def slot_exists(%{slot_name: slot_name, slot_policy: :existing_only}) do
+    "SELECT active, confirmed_flush_lsn, wal_status FROM pg_replication_slots WHERE #{slot_filter(slot_name)} AND NOT temporary LIMIT 1;"
+  end
+
   def slot_exists(%{slot_name: slot_name, ack_after_processing: true}) do
     "SELECT active, confirmed_flush_lsn, wal_status FROM pg_replication_slots WHERE #{slot_filter(slot_name)} LIMIT 1;"
   end

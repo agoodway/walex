@@ -38,6 +38,7 @@ defmodule WalEx.Config do
           | {:webhook_signing_secret, binary}
           | {:slot_name, binary}
           | {:durable_slot, boolean}
+          | {:slot_policy, :create_if_missing | :existing_only}
           | {:ack_after_processing, boolean}
           | {:standby_status_interval, pos_integer}
           | {:message_middleware, (term, term -> :ok | {:error, term})}
@@ -352,6 +353,18 @@ defmodule WalEx.Config do
 
   defp validate_ack_requirements(config) do
     cond do
+      Keyword.get(config, :slot_policy, :create_if_missing) not in [
+        :create_if_missing,
+        :existing_only
+      ] ->
+        {:error, "slot_policy must be :create_if_missing or :existing_only"}
+
+      config[:slot_policy] == :existing_only and config[:durable_slot] != true ->
+        {:error, "slot_policy: :existing_only requires durable_slot: true"}
+
+      config[:slot_policy] == :existing_only and not ack_after_processing?(config) ->
+        {:error, "slot_policy: :existing_only requires ack_after_processing: true"}
+
       not ack_after_processing?(config) ->
         :ok
 
@@ -404,6 +417,7 @@ defmodule WalEx.Config do
       webhook_signing_secret: Keyword.get(configs, :webhook_signing_secret),
       event_relay: Keyword.get(configs, :event_relay),
       slot_name: Keyword.get(configs, :slot_name) |> parse_slot_name(name),
+      slot_policy: Keyword.get(configs, :slot_policy, :create_if_missing),
       durable_slot: parse_boolean!(configs, :durable_slot),
       ack_after_processing: ack_after_processing,
       standby_status_interval:

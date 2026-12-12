@@ -232,6 +232,43 @@ defmodule WalEx.Replication.AckAfterProcessingTest do
         }
       ]
 
+    test "existing_only refuses a missing slot before streaming and after reconnect" do
+      app = app_name("existing_only")
+
+      start_config!(app,
+        durable_slot: true,
+        ack_after_processing: true,
+        slot_policy: :existing_only
+      )
+
+      state = server_state(app, step: :slot_exists)
+
+      assert {:noreply, waiting} =
+               capture_log_result(fn -> Server.handle_result(no_slot(), state) end)
+
+      assert_received {:telemetry, [:walex, :replication, :slot_missing], %{system_time: _},
+                       %{reason: :missing}}
+
+      {:noreply, disconnected} = Server.handle_disconnect(waiting)
+      {:query, _, connected} = Server.handle_connect(disconnected)
+      {:query, _, checking} = Server.handle_result([%Result{num_rows: 1}], connected)
+
+      assert {:noreply, ^checking} =
+               Server.handle_info({:check_slot_status, waiting.slot_check_token}, checking)
+
+      assert {:noreply, _} =
+               capture_log_result(fn -> Server.handle_result(no_slot(), checking) end)
+
+      assert_received {:telemetry, [:walex, :replication, :slot_missing], _, %{reason: :missing}}
+
+      assert {:noreply, _} =
+               capture_log_result(fn ->
+                 Server.handle_result(slot_with_status("lost"), checking)
+               end)
+
+      assert_received {:telemetry, [:walex, :replication, :slot_missing], _, %{reason: :lost}}
+    end
+
     test "is created on the first connect", %{state: state} do
       assert {:query, _query, %{step: :create_slot}} = Server.handle_result(no_slot(), state)
       refute_received {:telemetry, _, _, _}
@@ -315,10 +352,11 @@ defmodule WalEx.Replication.AckAfterProcessingTest do
 
       log =
         capture_log([level: :debug], fn ->
-          assert {:noreply, ^state} = Server.handle_info(:bogus, state)
+          assert {:noreply, ^state} =
+                   Server.handle_info({:tcp, :stale_socket, "wal-sentinel"}, state)
         end)
 
-      assert log =~ "bogus"
+      refute log =~ "wal-sentinel"
     end
 
     test "without ack_after_processing, a missing slot is still created" do
@@ -508,31 +546,101 @@ defmodule WalEx.Replication.AckAfterProcessingTest do
     end
 
     # A RELATION whose column list is cut short: the decoder raises on it.
-    @malformed_frame <<?R, 7::32, "public", 0, "t", 0, ?d, 1::16, 1, "x">>
+    @secret "WAL_ROW_SENTINEL_719"
+    @malformed_frame <<?R, 7::32, "public", 0, "t", 0, ?d, 1::16, 1, @secret::binary>>
 
-    test "a frame the decoder raises on disconnects and is counted" do
-      app = app_name("pipeline_decode_failed")
-      start_pipeline!(app, OkHandler, ack_after_processing: true)
-      lsn = 0x2_0000_00A0
+    test "malformed WAL disconnects safely in either mode and records the failed transaction" do
+      for ack <- [true, false] do
+        app = app_name("pipeline_decode_#{ack}")
+        start_config!(app, durable_slot: true, ack_after_processing: ack)
+        state = streaming_state(app, in_txn: true, txn_lsn: 42)
 
-      {:noreply, after_begin} = Server.handle_data(xlog(begin_msg(lsn)), streaming_state(app))
+        log =
+          capture_log(fn ->
+            assert {:disconnect, {:decode_failed, %{kind: :error, exception: MatchError}}} =
+                     result =
+                     Server.handle_data(xlog(@malformed_frame), state)
 
-      capture_log(fn ->
-        assert {:disconnect, {:decode_failed, %{kind: :error, exception: MatchError}}} =
-                 Server.handle_data(xlog(@malformed_frame), after_begin)
-      end)
+            refute inspect(result) =~ @secret
+          end)
 
-      assert 1 == Config.failure_count(app)
-      assert lsn == Config.failure_lsn(app)
+        refute log =~ @secret
+        assert 1 == Config.failure_count(app)
+        assert 42 == Config.failure_lsn(app)
+      end
     end
 
-    test "without ack_after_processing, a frame the decoder raises on still crashes" do
-      app = app_name("pipeline_decode_default")
-      start_pipeline!(app, OkHandler, ack_after_processing: false)
+    defp assert_reconnect_backoff(state) do
+      assert {:noreply, disconnected} = Server.handle_disconnect(state)
+      assert {:noreply, waiting} = Server.handle_connect(disconnected)
+      assert_receive {:resume_connect, _} = resume, 500
+      assert {:query, _, connected} = Server.handle_info(resume, waiting)
+      connected
+    end
 
-      assert_raise MatchError, fn ->
-        Server.handle_data(xlog(@malformed_frame), streaming_state(app))
+    test "the first handled commit clears a decode failure before BEGIN" do
+      app = app_name("pre_begin")
+      start_config!(app, durable_slot: true, ack_after_processing: true)
+
+      state =
+        streaming_state(app, failure_backoff_base_ms: 10, message_middleware: fn _, _ -> :ok end)
+
+      assert {:disconnect, {:decode_failed, _}} =
+               Server.handle_data(xlog(@malformed_frame), state)
+
+      assert Config.failure_count(app) == 1
+      assert Config.failure_lsn(app) == nil
+      connected = assert_reconnect_backoff(state)
+
+      {:noreply, opened} = Server.handle_data(xlog(begin_msg(42)), connected)
+      assert {:noreply, _, _} = Server.handle_data(xlog(commit_msg(42)), opened)
+      assert Config.failure_count(app) == 0
+    end
+
+    test "a missing synchronous publisher disconnects without exposing GenServer.call arguments" do
+      app = app_name("no_publisher")
+      start_config!(app, durable_slot: true, ack_after_processing: true)
+      state = streaming_state(app, in_txn: true, txn_lsn: 42, failure_backoff_base_ms: 10)
+      assert_dispatch_failure(state, :exit, nil)
+    end
+
+    for ack <- [true, false], {kind, exception} <- [error: RuntimeError, throw: nil, exit: nil] do
+      test "dispatch #{kind} is redacted and backs off with ack_after_processing: #{ack}" do
+        app = app_name("dispatch_#{unquote(kind)}_#{unquote(ack)}")
+        start_config!(app, durable_slot: true, ack_after_processing: unquote(ack))
+
+        state =
+          streaming_state(app,
+            in_txn: true,
+            txn_lsn: 42,
+            failure_backoff_base_ms: 10,
+            message_middleware: fn _, _ -> fail_dispatch(unquote(kind)) end
+          )
+
+        assert_dispatch_failure(state, unquote(kind), unquote(exception))
       end
+    end
+
+    defp fail_dispatch(:error), do: raise(@secret)
+    defp fail_dispatch(:throw), do: throw(@secret)
+    defp fail_dispatch(:exit), do: exit(@secret)
+
+    defp assert_dispatch_failure(state, kind, exception) do
+      attach_telemetry([[:walex, :replication, :handler_failed]])
+
+      log =
+        capture_log(fn ->
+          assert {:disconnect, {:dispatch_failed, %{kind: ^kind, exception: ^exception}}} =
+                   result = Server.handle_data(xlog(insert_frame(@secret)), state)
+
+          refute inspect(result) =~ @secret
+        end)
+
+      refute log =~ @secret
+      refute_received {:telemetry, [:walex, :replication, :handler_failed], _, _}
+      assert 1 == Config.failure_count(state.app_name)
+      assert 42 == Config.failure_lsn(state.app_name)
+      assert_reconnect_backoff(state)
     end
 
     test "a change that does not match its relation's columns disconnects and is counted" do
@@ -738,9 +846,9 @@ defmodule WalEx.Replication.AckAfterProcessingTest do
     test "that is neither :ok nor an error fails closed with ack_after_processing" do
       app = app_name("middleware_other_#{System.unique_integer([:positive])}")
       start_config!(app, durable_slot: true, ack_after_processing: true)
-      odd = streaming_state(app, in_txn: true, message_middleware: fn _, _ -> nil end)
+      odd = streaming_state(app, in_txn: true, message_middleware: fn _, _ -> @secret end)
 
-      assert {:disconnect, {:unexpected_middleware_result, nil}} =
+      assert {:disconnect, :unexpected_middleware_result} =
                Server.handle_data(xlog(commit_msg(0x20)), odd)
 
       assert 1 == Config.failure_count(app)

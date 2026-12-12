@@ -17,6 +17,7 @@ in one application. A minimal config and supervisor setup is in the
 | [`subscriptions`](#publication-and-subscriptions) | required | each transaction |
 | [`modules`](#name-and-event-modules) | `[]` | each transaction |
 | [`slot_name`](#replication-slot) | `<name>_walex` | the replication server starts |
+| [`slot_policy`](#replication-slot) | `:create_if_missing` | startup only |
 | [`durable_slot`](#replication-slot) | `false` | the replication server starts |
 | [`ack_after_processing`](#ack_after_processing) | `false` | startup only |
 | [`standby_status_interval`](#standby_status_interval) | none, `10_000` with `ack_after_processing` | startup only |
@@ -135,6 +136,26 @@ config :my_app, WalEx,
   away.
 - A durable slot retains WAL while WalEx is not consuming. See [Limiting
   retained WAL](postgres-setup.md#limiting-retained-wal).
+
+`slot_policy` accepts two atoms. The default `:create_if_missing` preserves
+automatic creation, subject to the reconnect guard described in
+[Delivery Guarantees](delivery-guarantees.md#a-missing-or-lost-slot).
+Use `:existing_only` for externally managed slots. It requires
+`durable_slot: true`, `ack_after_processing: true` and PostgreSQL 13+.
+On startup and every reconnect WalEx waits for a permanent
+`pgoutput` slot in this database with the configured name. Invalid policies
+raise at startup. WalEx never creates a slot in this mode.
+
+For example, provision `my_app_slot` before starting WalEx with this configuration.
+
+```elixir
+config :my_app, WalEx,
+  # ...
+  durable_slot: true,
+  slot_name: :my_app_slot,
+  slot_policy: :existing_only,
+  ack_after_processing: true
+```
 
 For stronger delivery guarantees on a durable slot, see
 [`ack_after_processing`](#ack_after_processing) and
